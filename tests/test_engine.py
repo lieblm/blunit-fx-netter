@@ -5,11 +5,11 @@ import unittest
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
-from blunit_fx.models import OrderSide, ClientOrder, TradeRecord
+from blunit_fx.models import CurrencyPair, OrderSide, ClientOrder, TradeRecord
 from blunit_fx.pricing import PricingModel
 from blunit_fx.engine import NetterEngine, InternalizerEngine
 from blunit_fx.simulator import OrderGenerator, SimulationRunner
-from blunit_fx.data_loader import MarketCandle, load_market_data
+from blunit_fx.data_loader import MarketCandle, load_market_data, load_aligned_market_data
 
 
 
@@ -218,8 +218,24 @@ class TestInternalizerEngine(unittest.TestCase):
         self.assertIsNotNone(hedge_25)
         self.assertEqual(hedge_25.hedge_type, "TIME_STOP")
         self.assertEqual(hedge_25.side, OrderSide.BUY)
-        # NOP reduced to target ratio (50% of 10k = 5k buffer) -> since -4k <= 5k, it reduces to target_nop_mag
         self.assertAlmostEqual(engine.nop_eur, 0.0)
+
+        # Verify large stale position (>50% buffer) also flattens cleanly to 0 in a single TIME_STOP trade
+        order_big = ClientOrder(
+            order_id="ORD-AGING-2",
+            timestamp=t_25h,
+            side=OrderSide.SELL,
+            volume_eur=8_000.0,
+        )
+        engine.process_order(order_big, current_market_rate=24.50)
+        self.assertAlmostEqual(engine.nop_eur, 8_000.0)
+        t_50h = datetime(2026, 1, 3, 12, 0, 0, tzinfo=timezone.utc)
+        hedge_50 = engine.evaluate_market_tick(t_50h, market_rate=24.50)
+        self.assertIsNotNone(hedge_50)
+        self.assertEqual(hedge_50.hedge_type, "TIME_STOP")
+        self.assertAlmostEqual(hedge_50.volume_eur, 8_000.0)
+        self.assertAlmostEqual(engine.nop_eur, 0.0)
+        self.assertIsNone(engine.evaluate_market_tick(datetime(2026, 1, 3, 16, 0, 0, tzinfo=timezone.utc), market_rate=24.50))
 
     def test_weekend_flattening(self):
         engine = InternalizerEngine(
@@ -360,6 +376,151 @@ class TestSimulator(unittest.TestCase):
 
         self.assertLess(summary["total_orders"], len(candles))
         self.assertIn("time_stop_hedge_count", summary)
+
+
+class TestMultiCurrencyUSDHub(unittest.TestCase):
+    def setUp(self):
+        self.pricing = PricingModel(
+            mid_rate=24.20,
+            eur_usd_mid_rate=1.10,
+            spread_pct=0.004,
+            skew_factor=0.0005,
+            hedge_limit=25_000.0,
+            usd_hedge_limit=15_000.0,
+        )
+
+    def test_multicurrency_pricing_and_synthetic_usd_czk(self):
+        # Synthetic USD/CZK mid = 24.20 / 1.10 = 22.00
+        usd_czk_mid = self.pricing.get_pair_mid_rate(
+            CurrencyPair.USD_CZK, eur_czk_mid=24.20, eur_usd_mid=1.10
+        )
+        self.assertAlmostEqual(usd_czk_mid, 22.00, places=4)
+
+        # Long USD (nop_usd = +15000) should push EUR/USD skewed mid UP and USD/CZK skewed mid DOWN
+        eu_skewed_long_usd = self.pricing.get_pair_skewed_mid(
+            CurrencyPair.EUR_USD, eur_czk_mid=24.20, eur_usd_mid=1.10, nop_usd=15_000.0
+        )
+        self.assertGreater(eu_skewed_long_usd, 1.10)
+
+        uc_skewed_long_usd = self.pricing.get_pair_skewed_mid(
+            CurrencyPair.USD_CZK, eur_czk_mid=24.20, eur_usd_mid=1.10, nop_usd=15_000.0
+        )
+        self.assertLess(uc_skewed_long_usd, 22.00)
+
+        # Spread profit for EUR/USD (1000 EUR) in CZK:
+        # 1000 * (1.10 * 0.002) = 2.2 USD; * (24.20 / 1.10 = 22.00) = 48.4 CZK
+        profit_czk = self.pricing.calculate_pair_spread_profit_czk(
+            pair=CurrencyPair.EUR_USD,
+            volume_base=1_000.0,
+            side=OrderSide.BUY,
+            eur_czk_mid=24.20,
+            eur_usd_mid=1.10,
+        )
+        self.assertAlmostEqual(profit_czk, 48.4, places=2)
+
+    def test_cross_currency_netting_eliminates_usd(self):
+        engine = NetterEngine(
+            pricing_model=PricingModel(mid_rate=24.20, eur_usd_mid_rate=1.10, spread_pct=0.004),
+            hedge_limit=25_000.0,
+            usd_hedge_limit=15_000.0,
+            usd_large_order_threshold=None,
+        )
+        t0 = datetime(2026, 1, 5, 10, 0, tzinfo=timezone.utc)
+        # Client 1 sells 11,000 USD for CZK -> engine gets +11,000 USD
+        o1 = ClientOrder("ORD-U1", t0, OrderSide.SELL, 11_000.0, CurrencyPair.USD_CZK)
+        _, h1 = engine.process_order(o1, current_market_rate=24.20, current_eur_usd_rate=1.10)
+        self.assertIsNone(h1)
+        self.assertAlmostEqual(engine.nop_usd, 11_000.0)
+
+        # Client 2 sells 10,000 EUR for USD (buys ~11,000 USD at ~1.10 - half_spread)
+        o2 = ClientOrder("ORD-U2", t0 + timedelta(hours=1), OrderSide.SELL, 10_000.0, CurrencyPair.EUR_USD)
+        _, h2 = engine.process_order(o2, current_market_rate=24.20, current_eur_usd_rate=1.10)
+        self.assertIsNone(h2)
+        # USD exposure practically netted out internally!
+        self.assertLess(abs(engine.nop_usd), 50.0)
+        self.assertEqual(len(engine.hedges), 0)
+
+    def test_usd_hub_hedge_via_eur_usd(self):
+        engine = NetterEngine(
+            pricing_model=self.pricing,
+            hedge_limit=25_000.0,
+            usd_hedge_limit=15_000.0,
+            usd_hedge_target_ratio=0.0,
+            usd_large_order_threshold=None,
+        )
+        t0 = datetime(2026, 1, 5, 10, 0, tzinfo=timezone.utc)
+        # Client sells 16,500 USD on USD/CZK -> exceeds 15,000 USD limit -> sweeps via EUR/USD!
+        order = ClientOrder("ORD-USD-BIG", t0, OrderSide.SELL, 16_500.0, CurrencyPair.USD_CZK)
+        _, hedge = engine.process_order(order, current_market_rate=24.20, current_eur_usd_rate=1.10)
+
+        self.assertIsNotNone(hedge)
+        self.assertEqual(hedge.currency_pair, CurrencyPair.EUR_USD)
+        self.assertEqual(hedge.hedge_type, "HARD_STOP")
+        # Engine was long USD -> sells USD / buys EUR on EUR/USD
+        self.assertEqual(hedge.side, OrderSide.BUY)
+        self.assertAlmostEqual(hedge.volume_eur, 16_500.0 / 1.10, places=2)
+        self.assertAlmostEqual(engine.nop_usd, 0.0, places=4)
+        self.assertAlmostEqual(engine.nop_eur, 15_000.0, places=2)
+
+    def test_usd_opportunistic_hedge_inverted_direction(self):
+        engine = NetterEngine(
+            pricing_model=PricingModel(mid_rate=24.20, eur_usd_mid_rate=1.10, spread_pct=0.004),
+            hedge_limit=25_000.0,
+            enable_opportunistic_hedge=True,
+            usd_hedge_limit=15_000.0,
+            usd_opportunistic_threshold=5_000.0,
+            timing_window=5,
+            usd_timing_k=0.5,
+            usd_large_order_threshold=None,
+        )
+        t0 = datetime(2026, 1, 5, 10, 0, tzinfo=timezone.utc)
+        # Build EUR/USD history around 1.10 and accumulate +6,000 USD
+        for i in range(5):
+            o = ClientOrder(f"ORD-PRE-{i}", t0 + timedelta(minutes=i), OrderSide.SELL, 1_200.0, CurrencyPair.USD_CZK)
+            engine.process_order(o, current_market_rate=24.20, current_eur_usd_rate=1.10)
+
+        self.assertAlmostEqual(engine.nop_usd, 6_000.0)
+        self.assertEqual(len(engine.hedges), 0)
+
+        # EUR/USD drops to 1.05 (USD strengthened -> ideal time to buy EUR with USD!)
+        hedge = engine.evaluate_market_tick(
+            t0 + timedelta(hours=4), market_rate=24.20, eur_usd_rate=1.05
+        )
+        self.assertIsNotNone(hedge)
+        self.assertEqual(hedge.currency_pair, CurrencyPair.EUR_USD)
+        self.assertEqual(hedge.hedge_type, "OPPORTUNISTIC")
+        self.assertEqual(hedge.side, OrderSide.BUY)
+        self.assertAlmostEqual(engine.nop_usd, 0.0)
+
+    def test_multicurrency_aligned_simulator(self):
+        ez_candles = [
+            MarketCandle(datetime(2026, 1, 5, 4 * i, 0, tzinfo=timezone.utc), 24.50, 24.55, 24.48, 24.50 + 0.01 * i)
+            for i in range(6)
+        ]
+        eu_candles = [
+            MarketCandle(datetime(2026, 1, 5, 4 * i, 0, tzinfo=timezone.utc), 1.08, 1.09, 1.07, 1.08 + 0.002 * i)
+            for i in range(6)
+        ]
+        engine = NetterEngine(
+            pricing_model=PricingModel(mid_rate=24.50, eur_usd_mid_rate=1.08, spread_pct=0.004),
+            hedge_limit=25_000.0,
+            usd_hedge_limit=15_000.0,
+        )
+        runner = SimulationRunner(engine=engine)
+        summary = runner.run_historical(
+            candles=ez_candles,
+            eur_usd_candles=eu_candles,
+            orders_per_candle=2,
+            pair_weights={
+                CurrencyPair.EUR_CZK: 0.5,
+                CurrencyPair.EUR_USD: 0.3,
+                CurrencyPair.USD_CZK: 0.2,
+            },
+            seed=42,
+        )
+        self.assertEqual(summary["total_orders"], 12)
+        self.assertGreater(summary["usd_orders_count"], 0)
+        self.assertEqual(summary["usd_czk_hedge_count"], 0)  # Never hedges USD/CZK directly!
 
 
 if __name__ == "__main__":

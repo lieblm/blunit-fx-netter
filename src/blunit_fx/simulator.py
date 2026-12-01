@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Generator, List, Optional, Dict, Any, Union
 
-from .models import ClientOrder, OrderSide, ExecutionReport, HedgeTrade, TradeRecord
+from .models import CurrencyPair, ClientOrder, OrderSide, ExecutionReport, HedgeTrade, TradeRecord
 from .engine import NetterEngine, InternalizerEngine
 from .pricing import PricingModel
 from .data_loader import MarketCandle
@@ -66,6 +66,35 @@ class OrderGenerator:
                 volume_eur=float(volume),
             )
 
+    def _create_order(
+        self,
+        counter: int,
+        order_ts: datetime,
+        min_volume: float,
+        max_volume: float,
+        buy_probability: float,
+        pair_weights: Optional[Dict[CurrencyPair, float]] = None,
+    ) -> ClientOrder:
+        """Build a single synthetic order with optional currency pair weighting."""
+        side = OrderSide.BUY if self.rng.random() < buy_probability else OrderSide.SELL
+        raw_vol = self.rng.uniform(min_volume, max_volume)
+        volume = round(raw_vol / 50.0) * 50.0
+
+        pair = CurrencyPair.EUR_CZK
+        if pair_weights:
+            pairs = list(pair_weights.keys())
+            weights = list(pair_weights.values())
+            if pairs and sum(weights) > 0:
+                pair = self.rng.choices(pairs, weights=weights, k=1)[0]
+
+        return ClientOrder(
+            order_id=f"ORD-{counter:06d}",
+            timestamp=order_ts,
+            side=side,
+            volume_eur=float(volume),
+            currency_pair=pair,
+        )
+
     def generate_orders_for_candles(
         self,
         candles: List[MarketCandle],
@@ -73,58 +102,34 @@ class OrderGenerator:
         min_volume: float = 500.0,
         max_volume: float = 4000.0,
         buy_probability: float = 0.50,
+        pair_weights: Optional[Dict[CurrencyPair, float]] = None,
     ) -> List[tuple[ClientOrder, MarketCandle]]:
         """
         Generate orders synchronized with historical market candles.
-        Supports both high-frequency (orders_per_candle >= 1) and sparse flow (orders_per_candle < 1.0).
-        Each order is matched to its corresponding candle and prevailing price.
+        Supports both high-frequency (orders_per_candle >= 1) and sparse flow (orders_per_candle < 1.0),
+        as well as multi-currency pair weighting.
         """
         order_candle_pairs: List[tuple[ClientOrder, MarketCandle]] = []
         counter = 0
 
         for candle in candles:
             if orders_per_candle < 1.0:
-                # Stochastic arrival for sparse flow (e.g. 0.2 means ~20% probability per candle)
                 if self.rng.random() < orders_per_candle:
                     counter += 1
                     offset_seconds = self.rng.randint(60, 3600 * 3)
                     order_ts = candle.timestamp + timedelta(seconds=offset_seconds)
-                    side = (
-                        OrderSide.BUY
-                        if self.rng.random() < buy_probability
-                        else OrderSide.SELL
-                    )
-                    raw_vol = self.rng.uniform(min_volume, max_volume)
-                    volume = round(raw_vol / 50.0) * 50.0
-
-                    order = ClientOrder(
-                        order_id=f"ORD-{counter:06d}",
-                        timestamp=order_ts,
-                        side=side,
-                        volume_eur=float(volume),
+                    order = self._create_order(
+                        counter, order_ts, min_volume, max_volume, buy_probability, pair_weights
                     )
                     order_candle_pairs.append((order, candle))
             else:
                 num_orders = int(orders_per_candle)
                 for j in range(num_orders):
                     counter += 1
-                    # Offset timestamp slightly within the 4-hour window
                     offset_seconds = (j * 3600) + self.rng.randint(60, 1800)
                     order_ts = candle.timestamp + timedelta(seconds=offset_seconds)
-
-                    side = (
-                        OrderSide.BUY
-                        if self.rng.random() < buy_probability
-                        else OrderSide.SELL
-                    )
-                    raw_vol = self.rng.uniform(min_volume, max_volume)
-                    volume = round(raw_vol / 50.0) * 50.0
-
-                    order = ClientOrder(
-                        order_id=f"ORD-{counter:06d}",
-                        timestamp=order_ts,
-                        side=side,
-                        volume_eur=float(volume),
+                    order = self._create_order(
+                        counter, order_ts, min_volume, max_volume, buy_probability, pair_weights
                     )
                     order_candle_pairs.append((order, candle))
 
@@ -170,23 +175,16 @@ class SimulationRunner:
         buy_probability: float = 0.50,
         seed: Optional[int] = 42,
         verbose: bool = False,
+        eur_usd_candles: Optional[List[MarketCandle]] = None,
+        pair_weights: Optional[Dict[CurrencyPair, float]] = None,
     ) -> Dict[str, Any]:
         """
         Execute simulation over real historical candles with dynamic market pricing.
-        Supports dense order streams as well as sparse, low-frequency flows.
-
-        Args:
-            candles: Chronological sequence of real market candles.
-            orders_per_candle: Number of client orders generated per candle (or arrival probability if < 1.0).
-            min_volume: Minimum EUR client trade volume.
-            max_volume: Maximum EUR client trade volume.
-            buy_probability: Probability of client BUY order.
-            seed: RNG seed for reproducible client flow.
-            verbose: Verbose console logging flag.
-
-        Returns:
-            Dictionary with aggregated simulation metrics.
+        Supports dense/sparse order streams and multi-currency (EUR/CZK + EUR/USD + USD/CZK) flows.
         """
+        if eur_usd_candles is not None and len(eur_usd_candles) != len(candles):
+            raise ValueError("eur_usd_candles must be aligned and equal in length to candles.")
+
         generator = OrderGenerator(seed=seed)
         pairs = generator.generate_orders_for_candles(
             candles=candles,
@@ -194,44 +192,49 @@ class SimulationRunner:
             min_volume=min_volume,
             max_volume=max_volume,
             buy_probability=buy_probability,
+            pair_weights=pair_weights,
         )
 
         orders_by_candle: Dict[datetime, List[ClientOrder]] = {}
         for order, candle in pairs:
             orders_by_candle.setdefault(candle.timestamp, []).append(order)
 
-        for candle in candles:
+        for idx, candle in enumerate(candles):
+            eu_rate = eur_usd_candles[idx].mid_price if eur_usd_candles is not None else None
             candle_orders = orders_by_candle.get(candle.timestamp, [])
             if candle_orders:
                 for order in candle_orders:
-                    exec_rep, hedge = self.engine.process_order(
+                    hedges_before = len(self.engine.hedges)
+                    exec_rep, _ = self.engine.process_order(
                         order=order,
                         current_market_rate=candle.mid_price,
+                        current_eur_usd_rate=eu_rate,
                     )
                     if verbose:
                         print(
                             f"[{order.timestamp.strftime('%Y-%m-%d %H:%M:%S')}] {exec_rep.order_id} | "
-                            f"Market: {candle.mid_price:.4f} | Client {exec_rep.side.value:<4} "
-                            f"{exec_rep.volume_eur:9.2f} EUR @ {exec_rep.client_rate:.4f} | "
-                            f"NOP: {exec_rep.nop_after_eur:10.2f} EUR"
+                            f"{exec_rep.currency_pair.value} {exec_rep.side.value:<4} "
+                            f"{exec_rep.volume_eur:9.2f} @ {exec_rep.client_rate:.4f} | "
+                            f"NOP EUR: {exec_rep.nop_after_eur:9.2f} | USD: {exec_rep.nop_after_usd:9.2f}"
                         )
-                    if hedge and verbose:
-                        print(
-                            f"  >>> HEDGE ({hedge.hedge_type}): {hedge.hedge_id} | Market {hedge.side.value:<4} "
-                            f"{hedge.volume_eur:9.2f} EUR @ {hedge.hedge_rate:.4f} (Mid) | "
-                            f"NOP reset to {hedge.nop_after_eur:.2f} EUR"
-                        )
+                        for h in self.engine.hedges[hedges_before:]:
+                            print(
+                                f"  >>> HEDGE ({h.hedge_type} on {h.currency_pair.value}): {h.hedge_id} | "
+                                f"{h.side.value:<4} {h.volume_eur:9.2f} @ {h.hedge_rate:.4f}"
+                            )
             else:
-                tick_hedge = self.engine.evaluate_market_tick(
+                hedges_before = len(self.engine.hedges)
+                self.engine.evaluate_market_tick(
                     timestamp=candle.timestamp,
                     market_rate=candle.mid_price,
+                    eur_usd_rate=eu_rate,
                 )
-                if tick_hedge and verbose:
-                    print(
-                        f"  >>> TICK HEDGE ({tick_hedge.hedge_type}): {tick_hedge.hedge_id} | Market {tick_hedge.side.value:<4} "
-                        f"{tick_hedge.volume_eur:9.2f} EUR @ {tick_hedge.hedge_rate:.4f} (Mid) | "
-                        f"NOP reset to {tick_hedge.nop_after_eur:.2f} EUR"
-                    )
+                if verbose:
+                    for h in self.engine.hedges[hedges_before:]:
+                        print(
+                            f"  >>> TICK HEDGE ({h.hedge_type} on {h.currency_pair.value}): {h.hedge_id} | "
+                            f"{h.side.value:<4} {h.volume_eur:9.2f} @ {h.hedge_rate:.4f}"
+                        )
 
         summary = self.engine.get_summary()
         if candles:

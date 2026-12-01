@@ -1,10 +1,11 @@
 """Historical FX market data loader for EUR/CZK."""
 
+from bisect import bisect_right
 import csv
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import List, Optional, Union
+from typing import List, Optional, Tuple, Union
 
 
 @dataclass(frozen=True)
@@ -164,3 +165,37 @@ def load_market_data(
 
     candles.sort(key=lambda c: c.timestamp)
     return candles
+
+
+def load_aligned_market_data(
+    eur_czk_path: Union[str, Path],
+    eur_usd_path: Union[str, Path],
+    start_date: Optional[datetime] = None,
+    end_date: Optional[datetime] = None,
+) -> List[Tuple[MarketCandle, MarketCandle]]:
+    """
+    Load EUR/CZK and EUR/USD candles and align each EUR/CZK candle with the latest
+    prevailing EUR/USD quote using backward as-of matching.
+    """
+    ez_candles = load_market_data(eur_czk_path, start_date=start_date, end_date=end_date)
+    if not ez_candles:
+        return []
+
+    eu_start = (
+        (start_date if start_date.tzinfo else start_date.replace(tzinfo=timezone.utc)) - timedelta(days=7)
+        if start_date
+        else None
+    )
+    eu_candles = load_market_data(eur_usd_path, start_date=eu_start, end_date=end_date)
+    if not eu_candles:
+        raise ValueError(f"No EUR/USD candles found in {eur_usd_path} for aligned range.")
+
+    eu_timestamps = [c.timestamp for c in eu_candles]
+    aligned: List[Tuple[MarketCandle, MarketCandle]] = []
+    for ez in ez_candles:
+        idx = bisect_right(eu_timestamps, ez.timestamp) - 1
+        if idx < 0:
+            idx = 0
+        aligned.append((ez, eu_candles[idx]))
+
+    return aligned

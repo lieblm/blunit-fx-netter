@@ -20,10 +20,11 @@ from typing import Optional
 # Ensure src is on Python path
 sys.path.insert(0, str(Path(__file__).parent / "src"))
 
+from blunit_fx.models import CurrencyPair
 from blunit_fx.pricing import PricingModel
 from blunit_fx.engine import NetterEngine
 from blunit_fx.simulator import OrderGenerator, SimulationRunner
-from blunit_fx.data_loader import load_market_data
+from blunit_fx.data_loader import load_market_data, load_aligned_market_data
 
 
 def parse_date(date_str: Optional[str]) -> Optional[datetime]:
@@ -156,6 +157,23 @@ def parse_args() -> argparse.Namespace:
         help="Order volume threshold in EUR to trigger block order pass-through splitting",
     )
     parser.add_argument(
+        "--enable-usd",
+        action="store_true",
+        help="Enable 3-currency mode (EUR/CZK, EUR/USD, USD/CZK) using EUR Hub + EUR/USD hedging",
+    )
+    parser.add_argument(
+        "--eurusd-file",
+        type=str,
+        default="fxdata/eurusd-h4-bid-2000-01-03-2026-10-15.csv",
+        help="Path to historical EUR/USD candles CSV file (used when --enable-usd is active)",
+    )
+    parser.add_argument(
+        "--usd-hedge-limit",
+        type=float,
+        default=15_000.0,
+        help="USD NOP limit triggering EUR/USD hub sweep",
+    )
+    parser.add_argument(
         "--export-csv",
         type=str,
         default="fxdata/simulation_results.csv",
@@ -196,21 +214,42 @@ def main() -> None:
 
     # 1. Load real historical data if available
     if data_path.exists() and data_path.stat().st_size > 0:
-        candles = load_market_data(
-            filepath=data_path,
-            start_date=start_dt,
-            end_date=end_dt,
-        )
+        eur_usd_candles = None
+        pair_weights = None
+        if args.enable_usd and Path(args.eurusd_file).exists():
+            aligned = load_aligned_market_data(
+                eur_czk_path=data_path,
+                eur_usd_path=args.eurusd_file,
+                start_date=start_dt,
+                end_date=end_dt,
+            )
+            candles = [ez for ez, _ in aligned]
+            eur_usd_candles = [eu for _, eu in aligned]
+            pair_weights = {
+                CurrencyPair.EUR_CZK: 0.60,
+                CurrencyPair.EUR_USD: 0.25,
+                CurrencyPair.USD_CZK: 0.15,
+            }
+        else:
+            candles = load_market_data(
+                filepath=data_path,
+                start_date=start_dt,
+                end_date=end_dt,
+            )
+
         if not candles:
             print(f"Error: No candles found in {data_path} for date range {args.start_date} -> {args.end_date}")
             sys.exit(1)
 
         initial_mid = candles[0].mid_price
+        initial_eur_usd = eur_usd_candles[0].mid_price if eur_usd_candles else 1.08
         pricing = PricingModel(
             mid_rate=initial_mid,
+            eur_usd_mid_rate=initial_eur_usd,
             spread_pct=args.spread,
             skew_factor=args.skew_factor,
             hedge_limit=args.hedge_limit,
+            usd_hedge_limit=args.usd_hedge_limit,
         )
         engine = NetterEngine(
             pricing_model=pricing,
@@ -226,6 +265,7 @@ def main() -> None:
             weekend_flatten_hour=16,
             weekend_flatten_threshold=args.weekend_flatten_threshold,
             large_order_threshold=args.large_order_threshold,
+            usd_hedge_limit=args.usd_hedge_limit,
         )
         runner = SimulationRunner(engine=engine)
 
@@ -234,6 +274,8 @@ def main() -> None:
             orders_per_candle=args.orders_per_candle,
             seed=args.seed,
             verbose=args.verbose,
+            eur_usd_candles=eur_usd_candles,
+            pair_weights=pair_weights,
         )
     else:
         # Fallback to synthetic mode if CSV not provided

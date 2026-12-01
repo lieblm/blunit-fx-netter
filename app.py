@@ -18,10 +18,11 @@ import streamlit as st
 # Ensure src package is accessible
 sys.path.insert(0, str(Path(__file__).parent / "src"))
 
+from blunit_fx.models import CurrencyPair
 from blunit_fx.pricing import PricingModel, InventorySkewPricingModel
 from blunit_fx.engine import NetterEngine
 from blunit_fx.simulator import SimulationRunner
-from blunit_fx.data_loader import load_market_data
+from blunit_fx.data_loader import load_market_data, load_aligned_market_data
 
 
 # --- Page Configuration ---
@@ -102,6 +103,17 @@ def get_historical_candles(filepath: str, start_dt: datetime, end_dt: datetime):
     """Load and cache market candle data for the selected date range."""
     return load_market_data(
         filepath=Path(filepath),
+        start_date=start_dt,
+        end_date=end_dt,
+    )
+
+
+@st.cache_data(show_spinner=False)
+def get_aligned_historical_candles(eur_czk_path: str, eur_usd_path: str, start_dt: datetime, end_dt: datetime):
+    """Load and cache aligned EUR/CZK and EUR/USD candles."""
+    return load_aligned_market_data(
+        eur_czk_path=Path(eur_czk_path),
+        eur_usd_path=Path(eur_usd_path),
         start_date=start_dt,
         end_date=end_dt,
     )
@@ -319,13 +331,81 @@ seed_input = st.sidebar.number_input(
     help="Zajišťuje plnou reprodukovatelnost klientských toků",
 )
 
-run_button = st.sidebar.button("Spustit simulaci", type="primary", use_container_width=True)
+st.sidebar.subheader("Rozšíření o USD (EUR Hub)")
+enable_usd_mode = st.sidebar.checkbox(
+    "Aktivovat multi-měnový režim (+ USD)",
+    value=False,
+    key="enable_usd_mode_cb",
+    help="Kótuje EUR/CZK, EUR/USD i syntetický USD/CZK. USD riziko hedguje prioritně přes likvidní EUR/USD.",
+)
+
+usd_controls_placeholder = st.sidebar.empty()
+
+if enable_usd_mode:
+    with usd_controls_placeholder.container():
+        eurusd_file_path = st.text_input(
+            "Soubor s kurzy EUR/USD",
+            value="fxdata/eurusd-h4-bid-2000-01-03-2026-10-15.csv",
+            key="eurusd_file_input",
+        )
+        share_eur_czk = st.slider("Podíl pokynů EUR/CZK (%)", 10, 90, 60, 5, key="share_ez")
+        share_eur_usd = st.slider("Podíl pokynů EUR/USD (%)", 5, 80, 25, 5, key="share_eu")
+        share_usd_czk = max(0, 100 - share_eur_czk - share_eur_usd)
+        st.caption(f"Podíl syntetického USD/CZK: **{share_usd_czk} %**")
+
+        usd_hedge_limit_input = st.number_input(
+            "Limit rizika NOP USD (USD)",
+            min_value=1000.0,
+            max_value=100000.0,
+            value=15000.0,
+            step=2500.0,
+            key="usd_hedge_limit_num",
+        )
+        usd_opp_threshold_input = st.slider(
+            "USD práh pro časování (USD)",
+            min_value=1000.0,
+            max_value=float(usd_hedge_limit_input),
+            value=min(5000.0, float(usd_hedge_limit_input)),
+            step=1000.0,
+            key="usd_opp_thresh_slider",
+        )
+        usd_max_hold_input = st.slider(
+            "USD Time-Stop limit (hodiny)",
+            min_value=4,
+            max_value=72,
+            value=24,
+            step=4,
+            key="usd_max_hold_slider",
+        )
+        hedge_usd_via_hub = st.checkbox(
+            "Hedgovat USD přes EUR/USD Hub (Doporučeno)",
+            value=True,
+            key="hedge_usd_hub_cb",
+            help="Místo drahého USD/CZK převádí USD expozici přes levný EUR/USD do EUR košíku.",
+        )
+        include_ext_spreads = st.checkbox(
+            "Započítat realistický tržní spread brokera",
+            value=True,
+            key="include_ext_spreads_cb",
+            help="EUR/USD: 0,2 bps | EUR/CZK: 3,0 bps | přímý USD/CZK: 5,0 bps",
+        )
+else:
+    usd_controls_placeholder.empty()
+    eurusd_file_path = "fxdata/eurusd-h4-bid-2000-01-03-2026-10-15.csv"
+    share_eur_czk, share_eur_usd, share_usd_czk = 100, 0, 0
+    usd_hedge_limit_input = 15000.0
+    usd_opp_threshold_input = 5000.0
+    usd_max_hold_input = 24
+    hedge_usd_via_hub = True
+    include_ext_spreads = False
+
+run_button = st.sidebar.button("Spustit simulaci", type="primary", use_container_width=True, key="run_sim_btn")
 
 
 # --- Main Application Header ---
 st.title("Blunit FX Netter - Dashboard")
 st.caption(
-    "Interní netting engine s oportunistickým hedgingem, řízením tržního rizika a škálováním pro pár EUR/CZK."
+    "Interní netting engine s oportunistickým hedgingem, řízením tržního rizika a EUR-Hub podporou pro USD."
 )
 
 # Convert dates to UTC datetimes
@@ -339,18 +419,37 @@ if not data_path.exists():
 
 # Load data and run simulation
 with st.spinner("Načítání tržních dat a provádění výpočtů..."):
-    candles = get_historical_candles(str(data_path), start_dt, end_dt)
+    eur_usd_candles = None
+    pair_weights = None
+    if enable_usd_mode:
+        eu_path = Path(eurusd_file_path)
+        if not eu_path.exists():
+            st.error(f"Soubor s daty EUR/USD nebyl nalezen: `{eu_path}`")
+            st.stop()
+        aligned = get_aligned_historical_candles(str(data_path), str(eu_path), start_dt, end_dt)
+        candles = [ez for ez, _ in aligned]
+        eur_usd_candles = [eu for _, eu in aligned]
+        pair_weights = {
+            CurrencyPair.EUR_CZK: float(share_eur_czk),
+            CurrencyPair.EUR_USD: float(share_eur_usd),
+            CurrencyPair.USD_CZK: float(share_usd_czk),
+        }
+    else:
+        candles = get_historical_candles(str(data_path), start_dt, end_dt)
 
 if not candles:
     st.warning("Pro zvolené časové období nebyly v datasetu nalezeny žádné tržní svíčky.")
     st.stop()
 
 initial_mid = candles[0].mid_price
+initial_eu_mid = eur_usd_candles[0].mid_price if eur_usd_candles else 1.08
 pricing = PricingModel(
     mid_rate=initial_mid,
+    eur_usd_mid_rate=initial_eu_mid,
     spread_pct=spread_pct_input / 100.0,
     skew_factor=skew_factor_val,
     hedge_limit=hedge_limit_input,
+    usd_hedge_limit=usd_hedge_limit_input,
 )
 engine = NetterEngine(
     pricing_model=pricing,
@@ -367,6 +466,13 @@ engine = NetterEngine(
     weekend_flatten_threshold=weekend_threshold_val,
     large_order_threshold=block_threshold_val,
     large_order_split_ratio=block_split_ratio_val,
+    usd_hedge_limit=usd_hedge_limit_input,
+    usd_opportunistic_threshold=usd_opp_threshold_input,
+    usd_max_holding_hours=float(usd_max_hold_input),
+    hedge_usd_via_eur_usd=hedge_usd_via_hub,
+    eur_czk_ext_spread_bps=3.0 if include_ext_spreads else 0.0,
+    eur_usd_ext_spread_bps=0.2 if include_ext_spreads else 0.0,
+    usd_czk_ext_spread_bps=5.0 if include_ext_spreads else 0.0,
 )
 runner = SimulationRunner(engine=engine)
 
@@ -375,6 +481,8 @@ summary = runner.run_historical(
     orders_per_candle=orders_per_candle_val,
     seed=seed_input,
     verbose=False,
+    eur_usd_candles=eur_usd_candles,
+    pair_weights=pair_weights,
 )
 
 records = engine.trade_log
@@ -384,12 +492,14 @@ df_records = pd.DataFrame([
         "timestamp": r.timestamp,
         "event_type": r.event_type,
         "event_subtype": getattr(r, "event_subtype", ""),
+        "currency_pair": getattr(r, "currency_pair", "EUR/CZK"),
         "side": r.side.value,
         "volume_eur": r.volume_eur,
         "execution_rate": r.execution_rate,
         "volume_czk": r.volume_czk,
         "spread_profit_czk": r.spread_profit_czk,
         "balance_eur": r.balance_eur,
+        "balance_usd": getattr(r, "balance_usd", 0.0),
         "balance_czk": r.balance_czk,
         "nop_eur": r.nop_eur,
         "market_rate": r.market_rate,
@@ -411,12 +521,15 @@ weekend_cnt = summary.get("weekend_flatten_hedge_count", 0)
 block_split_cnt = summary.get("block_split_hedge_count", 0)
 hard_hedges_cnt = summary.get("hard_hedge_count", summary.get("hedge_count", 0))
 
-# Calculate holding durations
+# Calculate holding durations (aligned with engine reset on hedge rebalance)
 holding_durations = []
 current_start = None
 for r in records:
     if abs(r.nop_eur) > 1e-4:
         if current_start is None:
+            current_start = r.timestamp
+        elif r.event_type == "HEDGE":
+            holding_durations.append((r.timestamp - current_start).total_seconds() / 3600.0)
             current_start = r.timestamp
     else:
         if current_start is not None:
@@ -475,6 +588,13 @@ with col4:
         hedge_sub_parts.append(f"Víkend: {weekend_cnt}")
     if hard_hedges_cnt > 0:
         hedge_sub_parts.append(f"Hard stop: {hard_hedges_cnt}")
+    if enable_usd_mode:
+        eu_hedges_cnt = summary.get("eur_usd_hedge_count", 0)
+        ez_hedges_cnt = summary.get("eur_czk_hedge_count", 0)
+        uc_hedges_cnt = summary.get("usd_czk_hedge_count", 0)
+        hedge_sub_parts.insert(0, f"EUR/USD: {eu_hedges_cnt} | EUR/CZK: {ez_hedges_cnt}")
+        if uc_hedges_cnt > 0:
+            hedge_sub_parts.insert(1, f"USD/CZK: {uc_hedges_cnt}")
     if not hedge_sub_parts:
         hedge_sub_parts.append(f"Hedgováno {summary['total_hedged_eur']:,.0f} EUR")
     hedge_subtext = " &bull; ".join(hedge_sub_parts)
@@ -649,7 +769,7 @@ with tab_nop:
         line_width=0,
     )
 
-    # NOP curve
+    # NOP curve (EUR)
     fig_nop.add_trace(
         go.Scatter(
             x=df_records["timestamp"],
@@ -657,9 +777,22 @@ with tab_nop:
             mode="lines",
             name="Otevřená pozice (NOP EUR)",
             line=dict(color="#2563eb", width=2),
-            hovertemplate="%{x}<br>NOP: %{y:,.2f} EUR<extra></extra>",
+            hovertemplate="%{x}<br>NOP EUR: %{y:,.2f} EUR<extra></extra>",
         )
     )
+
+    # NOP USD curve if multi-currency mode active
+    if enable_usd_mode:
+        fig_nop.add_trace(
+            go.Scatter(
+                x=df_records["timestamp"],
+                y=df_records["balance_usd"],
+                mode="lines",
+                name="Otevřená pozice (NOP USD)",
+                line=dict(color="#7c3aed", width=1.8, dash="dot"),
+                hovertemplate="%{x}<br>NOP USD: %{y:,.2f} USD<extra></extra>",
+            )
+        )
 
     # Opportunistic Hedge events
     opp_hedge_rows = df_records[(df_records["event_type"] == "HEDGE") & (df_records["event_subtype"] == "OPPORTUNISTIC")]
@@ -772,14 +905,14 @@ with tab_nop:
             line_dash="dot",
             line_color="#0284c7",
             annotation_text=f"Cílový buffer (+{target_val:,.0f} EUR)",
-            annotation_position="top left",
+            annotation_position="bottom right",
         )
         fig_nop.add_hline(
             y=-target_val,
             line_dash="dot",
             line_color="#0284c7",
             annotation_text=f"Cílový buffer (-{target_val:,.0f} EUR)",
-            annotation_position="bottom left",
+            annotation_position="top right",
         )
 
     fig_nop.add_hline(y=0, line_color="#94a3b8", line_width=1)
@@ -796,8 +929,12 @@ with tab_nop:
 
 with tab_rates:
     df_candles = pd.DataFrame([
-        {"timestamp": c.timestamp, "rate": c.mid_price}
-        for c in candles
+        {
+            "timestamp": c.timestamp,
+            "rate": c.mid_price,
+            "eur_usd": eur_usd_candles[idx].mid_price if eur_usd_candles is not None else None,
+        }
+        for idx, c in enumerate(candles)
     ])
     fig_rates = go.Figure()
     fig_rates.add_trace(
@@ -805,19 +942,41 @@ with tab_rates:
             x=df_candles["timestamp"],
             y=df_candles["rate"],
             mode="lines",
-            name="Referenční kurz (Mid)",
+            name="EUR/CZK (Mid)",
             line=dict(color="#475569", width=2),
-            hovertemplate="%{x}<br>Kurz: %{y:.4f} CZK/EUR<extra></extra>",
+            hovertemplate="%{x}<br>EUR/CZK: %{y:.4f}<extra></extra>",
         )
     )
-    fig_rates.update_layout(
-        title="Tržní kurz EUR/CZK (H4 svíčky)",
-        xaxis_title="Datum a čas",
-        yaxis_title="Kurz CZK za EUR",
-        template="plotly_white",
-        height=450,
-        margin=dict(l=20, r=20, t=40, b=20),
-    )
+    if enable_usd_mode and eur_usd_candles is not None:
+        fig_rates.add_trace(
+            go.Scatter(
+                x=df_candles["timestamp"],
+                y=df_candles["eur_usd"],
+                mode="lines",
+                name="EUR/USD (Mid)",
+                yaxis="y2",
+                line=dict(color="#2563eb", width=1.8),
+                hovertemplate="%{x}<br>EUR/USD: %{y:.4f}<extra></extra>",
+            )
+        )
+        fig_rates.update_layout(
+            title="Tržní kurzy EUR/CZK a EUR/USD (H4 svíčky)",
+            xaxis_title="Datum a čas",
+            yaxis=dict(title="EUR/CZK"),
+            yaxis2=dict(title="EUR/USD", overlaying="y", side="right"),
+            template="plotly_white",
+            height=450,
+            margin=dict(l=20, r=20, t=40, b=20),
+        )
+    else:
+        fig_rates.update_layout(
+            title="Tržní kurz EUR/CZK (H4 svíčky)",
+            xaxis_title="Datum a čas",
+            yaxis_title="Kurz CZK za EUR",
+            template="plotly_white",
+            height=450,
+            margin=dict(l=20, r=20, t=40, b=20),
+        )
     st.plotly_chart(fig_rates, use_container_width=True)
 
 
@@ -826,17 +985,21 @@ st.subheader("Deník transakcí a klientských operací")
 
 col_f1, col_f2 = st.columns([2.5, 1])
 with col_f1:
+    filter_options = [
+        "Všechny",
+        "Pouze klientské obchody",
+        "Všechny externí hedgy",
+        "Pouze oportunistické hedgy",
+        "Pouze časové hedgy (Time Stop)",
+        "Pouze víkendové hedgy (Weekend Flatten)",
+        "Pouze havarijní hedgy (Hard Stop)",
+    ]
+    if enable_usd_mode:
+        filter_options.append("Pouze EUR/USD hedgy")
+
     filter_type = st.radio(
         "Filtrovat transakce:",
-        options=[
-            "Všechny",
-            "Pouze klientské obchody",
-            "Všechny externí hedgy",
-            "Pouze oportunistické hedgy",
-            "Pouze časové hedgy (Time Stop)",
-            "Pouze víkendové hedgy (Weekend Flatten)",
-            "Pouze havarijní hedgy (Hard Stop)",
-        ],
+        options=filter_options,
         horizontal=True,
     )
 
@@ -852,6 +1015,8 @@ elif filter_type == "Pouze víkendové hedgy (Weekend Flatten)":
     display_df = df_records[(df_records["event_type"] == "HEDGE") & (df_records["event_subtype"] == "WEEKEND_FLATTEN")]
 elif filter_type == "Pouze havarijní hedgy (Hard Stop)":
     display_df = df_records[(df_records["event_type"] == "HEDGE") & (df_records["event_subtype"] == "HARD_STOP")]
+elif filter_type == "Pouze EUR/USD hedgy":
+    display_df = df_records[(df_records["event_type"] == "HEDGE") & (df_records["currency_pair"] == "EUR/USD")]
 else:
     display_df = df_records
 
@@ -865,27 +1030,35 @@ with col_f2:
         use_container_width=True,
     )
 
+ledger_cols = [
+    "trade_id",
+    "timestamp",
+    "event_type",
+    "event_subtype",
+    "currency_pair",
+    "side",
+    "volume_eur",
+    "execution_rate",
+    "volume_czk",
+    "spread_profit_czk",
+    "nop_eur",
+]
+if enable_usd_mode:
+    ledger_cols.append("balance_usd")
+ledger_cols.append("running_pnl_czk")
+
+col_formats = {
+    "volume_eur": "{:,.2f}",
+    "execution_rate": "{:.4f}",
+    "volume_czk": "{:,.2f} Kč",
+    "spread_profit_czk": "{:,.2f} Kč",
+    "nop_eur": "{:,.2f} €",
+    "balance_usd": "{:,.2f} $",
+    "running_pnl_czk": "{:,.2f} Kč",
+}
+
 st.dataframe(
-    display_df[[
-        "trade_id",
-        "timestamp",
-        "event_type",
-        "event_subtype",
-        "side",
-        "volume_eur",
-        "execution_rate",
-        "volume_czk",
-        "spread_profit_czk",
-        "nop_eur",
-        "running_pnl_czk",
-    ]].style.format({
-        "volume_eur": "{:,.2f} €",
-        "execution_rate": "{:.4f}",
-        "volume_czk": "{:,.2f} Kč",
-        "spread_profit_czk": "{:,.2f} Kč",
-        "nop_eur": "{:,.2f} €",
-        "running_pnl_czk": "{:,.2f} Kč",
-    }),
+    display_df[ledger_cols].style.format({k: v for k, v in col_formats.items() if k in ledger_cols}),
     use_container_width=True,
     height=350,
 )

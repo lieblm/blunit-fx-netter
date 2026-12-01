@@ -35,32 +35,39 @@ Systém podporuje jak rychlou syntetickou simulaci, tak **plný backtest na skut
 ```text
 blunit-fx-netter/
 ├── fxdata/
-│   ├── eurczk-h4-bid-2017-01-02-2026-10-15.csv  # Skutečná historická data EUR/CZK
+│   ├── eurczk-h4-bid-2017-01-02-2026-10-15.csv  # Skutečná historická data EUR/CZK (2017-2026)
+│   ├── eurczk-h4-bid-2000-01-03-2026-10-15.csv  # Dlouhá řada EUR/CZK (2000-2026, ČNB + H4)
+│   ├── eurusd-h4-bid-2000-01-03-2026-10-15.csv  # Historická řada EUR/USD (2000-2026, ČNB)
+│   ├── annual_backtests_2000_2024.csv            # Agregované roční výsledky za 25 let
 │   ├── backtest_2025.csv                         # Výsledky backtestu za rok 2025
 │   └── simulation_results.csv                    # Vygenerovaný detailní CSV výstup
 ├── src/
 │   └── blunit_fx/
 │       ├── __init__.py      # Exportované API balíčku
-│       ├── data_loader.py   # Načítání a filtrace historických svíček z CSV
-│       ├── models.py        # Datové třídy (ClientOrder, TradeRecord, HedgeTrade, AccountState)
-│       ├── pricing.py       # PricingModel (dynamické bid/ask kurzy a spread)
-│       ├── engine.py        # NetterEngine (omnibus účet, NOP, hedging, ledger)
-│       └── simulator.py     # SimulationRunner s podporou historických svíček a CSV exportu
+│       ├── data_loader.py   # Načítání, filtrace a párové zarovnání svíček z CSV
+│       ├── models.py        # Datové třídy (CurrencyPair, ClientOrder, TradeRecord, HedgeTrade, AccountState)
+│       ├── pricing.py       # PricingModel (EUR/CZK, EUR/USD, syntetický USD/CZK, skewing)
+│       ├── engine.py        # NetterEngine (tří-měnový omnibus účet, EUR-Hub USD hedging, časové pojistky)
+│       └── simulator.py     # SimulationRunner s podporou hustých, řídkých i multi-měnových toků
 ├── tests/
 │   ├── __init__.py
-│   └── test_engine.py       # Kompletní testovací sada (unittest)
+│   └── test_engine.py       # Kompletní testovací sada (22 unittest testů)
 ├── scripts/
-│   ├── build_h4_dataset.py  # Skript pro stažení/sestavení kompletního H4 datasetu
-│   └── fetch_all_data.py    # Pomocný skript pro stahování dat
+│   ├── build_h4_dataset.py       # Sestavení H4 datasetu EUR/CZK (2017-2026)
+│   ├── build_full_2000_2026.py   # Sestavení 25letého datasetu EUR/CZK z archivu ČNB
+│   ├── build_eurusd_dataset.py   # Stažení a sestavení historického EUR/USD datasetu ČNB
+│   ├── backtest_2000_2024.py     # Dávkový 25letý backtest
+│   ├── backtest_usd_comparison.py# Srovnávací backtest EUR Hub vs. přímý USD/CZK
+│   └── fetch_all_data.py         # Pomocný skript pro stahování dat
 ├── app.py                   # Interaktivní webový dashboard (Streamlit + Plotly)
 ├── main.py                  # CLI vstupní bod simulátoru
+├── BROKER_RFP_vB.md         # Technické a obchodní zadání pro EU/EEA hedging brokera (Vrstva B)
+├── MANAZERSKE_SHRNUTI.md    # Manažerské shrnutí, 25letý backtest a parametry USD rozšíření
 ├── pyproject.toml           # Konfigurace balíčku
 ├── requirements.txt         # Závislosti projektu (streamlit, plotly, pandas)
-├── MANAZERSKE_SHRNUTI.md    # Manažerské shrnutí srovnání 2023 vs 2025
 ├── .gitignore
 ├── GEMINI.md                # Směrnice asistenta
 └── README.md                # Tato dokumentace
-
 ```
 
 ---
@@ -96,6 +103,7 @@ Dashboard nabízí:
 - **Dynamický Time-Decay:** Postupný útlum oportunistického prahu a $k$-parametru v čase pro hladší likvidaci inventáře.
 - **Páteční zploštění (Weekend Flattening):** Automatická redukce pozice v pátek v 16:00 UTC pro eliminaci víkendového gap risku a swapových nákladů.
 - **Dělení velkých objednávek (Block Order Split):** Okamžité částečné zajištění nadlimitních klientských tiketů na mezibankovním trhu.
+- **Rozšíření o USD (EUR Hub):** Kótování `EUR/CZK`, `EUR/USD` a syntetického `USD/CZK` s křížovým nettingem ve společné peněžence (`EUR`, `USD`, `CZK`) a levným čištěním dolarové expozice přes `EUR/USD` místo přímého `USD/CZK`.
 - **Cenové vychylování (Inventory Skewing):** Algoritmické posouvání klientských kurzů podle stavu sběrného účtu pro přirozený rebalancing.
 - **Částečný hedging:** Možnost volby mezi kompletním vynulováním (0 EUR) a částečným dorovnáním (50 % limitu) pro zachování nettingové kapacity.
 - Okamžitý přepočet KPI (obrat, míra internalizace, čistý MtM zisk, detailní rozpad hedgů podle typů).
@@ -144,6 +152,9 @@ python3 main.py --start-date 2024-01-01 --end-date 2024-01-31 --print-csv --csv-
 | `--weekend-flatten` | `False` | Aktivuje zploštění pozice v pátek v 16:00 UTC před víkendem |
 | `--weekend-flatten-threshold` | `5000.0` | Maximální povolený NOP v EUR přes víkend |
 | `--large-order-threshold` | `None` | Objemový práh v EUR pro okamžité rozdělení velkého pokynu (Block Split) |
+| `--enable-usd` | `False` | Aktivuje tří-měnový režim (`EUR/CZK`, `EUR/USD`, `USD/CZK`) přes EUR Hub |
+| `--eurusd-file` | `fxdata/eurusd-h4-bid-2000-01-03-2026-10-15.csv` | Cesta k historickým svíčkám `EUR/USD` |
+| `--usd-hedge-limit` | `15000.0` | Limit NOP v USD pro spuštění zajištění přes `EUR/USD` |
 | `--export-csv` | `fxdata/simulation_results.csv` | Cesta pro uložení kompletního CSV výstupu |
 | `--print-csv` | `False` | Vypíše CSV výstup přímo do konzole |
 | `--csv-limit` | `None` (vše) | Maximální počet řádků vypsaných do konzole při `--print-csv` |
@@ -161,12 +172,15 @@ Vygenerovaný CSV soubor (`fxdata/simulation_results.csv`) obsahuje chronologick
 | `trade_id` | Text | Identifikátor pokynu klienta (`ORD-000001`) nebo zajištění (`HEDGE-0001`) |
 | `timestamp` | ISO Datetime | Časové razítko exekuce obchodu |
 | `event_type` | `CLIENT` / `HEDGE` | Typ události: klientský obchod nebo externí tržní hedge |
-| `side` | `BUY` / `SELL` | Směr transakce v EUR z pohledu protistrany |
-| `volume_eur` | Float | Objem transakce v EUR |
-| `execution_rate` | Float | Realizovaný kurz (klientský Ask/Bid nebo tržní Mid pro hedge) |
-| `volume_czk` | Float | Objem transakce v CZK |
+| `event_subtype` | Text | Podtyp hedge (`OPPORTUNISTIC`, `TIME_STOP`, `WEEKEND_FLATTEN`, `BLOCK_SPLIT`, `HARD_STOP`) |
+| `currency_pair` | Text | Měnový pár (`EUR/CZK`, `EUR/USD`, `USD/CZK`) |
+| `side` | `BUY` / `SELL` | Směr transakce v základní měně z pohledu protistrany |
+| `volume_eur` | Float | Objem transakce v základní měně |
+| `execution_rate` | Float | Realizovaný kurz (klientský Ask/Bid nebo externí hedge kurz) |
+| `volume_czk` | Float | Objem transakce (nebo CZK ekvivalent u `EUR/USD`) |
 | `spread_profit_czk` | Float | Zisk ze spreadu z tohoto obchodu v CZK (u hedge = 0) |
 | `balance_eur` | Float | Zůstatek EUR sběrného účtu po provedení obchodu |
+| `balance_usd` | Float | Zůstatek USD sběrného účtu po provedení obchodu |
 | `balance_czk` | Float | Zůstatek CZK sběrného účtu po provedení obchodu |
 | `nop_eur` | Float | Aktuální Net Open Position v EUR po obchodu |
 | `market_rate` | Float | Převládající tržní středový kurz v době obchodu |
